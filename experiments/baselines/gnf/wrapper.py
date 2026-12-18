@@ -32,7 +32,7 @@ import numpy as np
 import torch
 
 from experiments.baselines.gnf import buildFCNormalizingFlow, DAGConditioner, MonotonicNormalizer
-
+from triangularmap.utils.train_memory import TrainMemory
 
 class GNFBaseline:
     def __init__(self, emb_net=(60, 60, 60, 30), int_net=(100, 100, 100), nb_steps=20,
@@ -83,7 +83,7 @@ class GNFBaseline:
 
     def fit(self, X: np.ndarray, epochs: int = 200, batch_size: int = 100,
             lr: float = 1e-3, weight_decay: float = 1e-5, verbose: bool = False,
-            X_val: np.ndarray = None, eval_every: int = 0):
+            X_val: np.ndarray = None, eval_every: int = 0,track_memory: bool = False) -> "GNFBaseline":
         X = np.asarray(X, dtype=np.float32)
         self.d_ = X.shape[1]
         self.flow = self._build(self.d_).to(self.device)
@@ -107,7 +107,9 @@ class GNFBaseline:
         self.step_log_ = []         # to the budget); the row's NLL is then untrained, not a result
 
         n = len(X_t)
+        mem = TrainMemory(on = track_memory) # peak CUDA memory of the training steps only (read-only)
         for epoch in range(epochs):
+            mem.begin()
             with torch.no_grad():                       # their per-epoch A clean-up
                 for cond in self.flow.getConditioners():
                     cond.constrainA(zero_threshold=0.)
@@ -130,6 +132,7 @@ class GNFBaseline:
                 loss.backward(retain_graph=True)
                 opt.step()
             if nan_hit:
+                mem.end()
                 self.nan_epoch_ = epoch
                 break
             loss_avg = loss_tot / n_batches
@@ -140,7 +143,7 @@ class GNFBaseline:
             for line in msg.splitlines():           # keep only the event lines, tagged by epoch
                 if "ost processing" in line or "Error" in line or "edges" in line or "cycle" in line:
                     self.step_log_.append(f"epoch {epoch}: {line.strip()}")
-
+            mem.end()                               # their dual update above counts; the evals below do not
             if verbose and epoch % 100 == 0:
                 c0 = self.flow.getConditioners()[0]
                 print(f"epoch {epoch}  loss {float(loss_avg):.3f}  dagness {float(max(self.flow.DAGness())):.3g}"
@@ -183,6 +186,7 @@ class GNFBaseline:
         self.last_state_ = self._cpu_state()
         if self.best_state_ is not None:                # restore best, the flow baselines' convention
             self.flow.load_state_dict(self.best_state_)
+        self.peak_mem_train_mb_, self.peak_mem_fit_all_mb_ = mem.finish()
         return self
 
     def log_pdf(self, X: np.ndarray) -> np.ndarray:
@@ -204,6 +208,25 @@ class GNFBaseline:
             out.append(z.cpu().numpy())
         return np.concatenate(out, axis=0)
 
+
+    @torch.no_grad()
+    def pullback(self, Z: np.ndarray, **kwargs) -> np.ndarray:
+        """x = T^{-1}(z) with the authors' own inversion, unmodified: their flow.invert (20-step
+        bisection on [-20, 20], depth+1 fixed-point sweeps) at their evaluation setting
+        (nb_steps + 20). Only their per-sweep progress print is silenced."""
+        self.flow.eval()
+        for nrm in self.flow.getNormalizers():
+            nrm.nb_steps = self.nb_steps + 20
+        z = torch.tensor(np.asarray(Z, np.float32), device=self.device)
+        with contextlib.redirect_stdout(io.StringIO()):
+            x = self.flow.invert(z)
+        return x.cpu().numpy()
+
+    def sample(self, n: int, rng=None) -> np.ndarray:
+        rng = rng if rng is not None else np.random.default_rng()
+        return self.pullback(rng.standard_normal((n, self.d_)).astype(np.float32))
+
+    
     def get_adjacency_matrix(self) -> np.ndarray:
         """Binary DAG via the authors' post_process(), applied to a copy of the current
         weights (state-faithful under eval_both's best/last swapping; model unmutated)."""

@@ -12,6 +12,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from triangularmap.interface import BaseTransportMap
 from triangularmap.monotonic import MonotonicActivation
 from triangularmap.triangular_ordering import TriangularOrdering
+from triangularmap.utils.train_memory import TrainMemory
 
 EBIC_C = 0.23
 
@@ -647,7 +648,7 @@ class SSTM(BaseTransportMap, nn.Module):
     def fit(self, X: np.ndarray, epochs=10, batch_size=64, lr_map=1e-2, lr_ordering=1e-2,lr_sparsity=1e-2, l2=0.0, l1=None,
             sparsity_strength=0.0, verbose=False, logger=None, checkpoint_dir=None, n_checkpoints=0, X_val=None, optimizer="adam",
             map_refine_tail=False, n_samples=10, warmup=50, lr_decay=None,
-            compile=False) -> "SSTM":
+            compile=False, track_memory=False) -> "SSTM":
         """Fit the map, the ordering and the sparsity pattern jointly.
 
         X: [n, K] training data. Returns self.
@@ -791,7 +792,10 @@ class SSTM(BaseTransportMap, nn.Module):
         
         self.val_history_, self.best_val_nll_, self.best_epoch_ = [], float("inf"), None
         self.best_state_ = self.last_state_ = None       # CPU state_dict copies (X_val given)
+
+        mem = TrainMemory(on = track_memory) # peak CUDA memory of the training steps only (read-only)
         for epoch in range(total_epochs):
+            mem.begin()
             epoch_losses    = torch.zeros((), device=self.device)
             sparsity_losses = torch.zeros((), device=self.device)
             ep_l0 = ep_ent = 0.0   # separated loss terms for the logger
@@ -852,7 +856,7 @@ class SSTM(BaseTransportMap, nn.Module):
                     ep_grad_total += tn; ep_grad_logits += gln; ep_grad_gate += ggn
                     ep_grad_net += max(0.0, tn * tn - gln * gln - ggn * ggn) ** 0.5
                 count += 1
-
+            mem.end() # logger, checkpoints and the val trace below are excluded
             
         
 
@@ -900,6 +904,7 @@ class SSTM(BaseTransportMap, nn.Module):
             scheduler.step()
         if X_val is not None:                    # final weights stay the LAST epoch (no selection);
             self.last_state_ = self._cpu_state()  # best_state_ is kept so callers can evaluate it too
+        self.peak_mem_train_mb_, self.peak_mem_fit_all_mb_ = mem.finish()
         return self
 
     def _cpu_state(self) -> dict:
@@ -1163,7 +1168,7 @@ class SSTM(BaseTransportMap, nn.Module):
 
         u = torch.zeros((batch_size, K), device=self.device)
         u_try = torch.zeros((batch_size, K), device=self.device)
-        max_expand, n_bisect = 50, 50
+        max_expand, n_bisect = 50, int(kwargs.get("n_bisect", 50))
 
         
         for idx in groups:                          

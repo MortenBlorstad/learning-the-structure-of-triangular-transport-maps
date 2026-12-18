@@ -65,7 +65,8 @@ def parent_mask(B, order):
     return m
 
 
-def build_model(model_name, d, seed, B, true_order, X_train, be, notears, random_order=None, flows=None):
+def build_model(model_name, d, seed, B, true_order, X_train,
+                be=None, notears=None, random_order=None, flows=None, gnf=None,n =None):
     """Construct the model for one cell. The SSTM variants differ only in the structure
     source; maf/nsf are external flow baselines (no structure)."""
     if model_name == "maf":
@@ -76,6 +77,13 @@ def build_model(model_name, d, seed, B, true_order, X_train, be, notears, random
         c = flows["NSF"]
         return NSFBaseline(c["transforms"], c["hidden_features"], num_blocks=c["num_blocks"],
                            dropout=c["dropout"], bins=c["bins"], tail_bound=c["tail_bound"])
+    
+    if model_name == "gnf":
+            per_n = lambda v: v[n] if isinstance(v, dict) else v
+            return GNFBaseline(emb_net=gnf["emb_net"], int_net=gnf["int_net"], nb_steps=gnf["nb_steps"],
+                            solver=gnf["solver"], l1=gnf["l1"],
+                            nb_steps_dual=per_n(gnf["nb_steps_dual"]), gamma=per_n(gnf.get("gamma")))
+    
     common = dict(input_size=d, hidden=list(be["hidden"]), output_dim=1,
                   disconnect_first_n=be["disconnect_first_n"], random_state=seed,
                   gate_method=be["gate_method"])
@@ -95,7 +103,40 @@ def build_model(model_name, d, seed, B, true_order, X_train, be, notears, random
         order_ns = ig.Graph.Adjacency(A.tolist()).topological_sorting()
         return SSTM(**common, fixed_order=order_ns,
                             fixed_sparsity=parent_mask(A, order_ns))
+    
     raise ValueError(f"unknown model '{model_name}' (expected {MODELS})")
+
+def fit_kw(model_name, be=None, flows=None, gnf=None, n=None) -> dict:
+    """Training settings for build_model's model (callers add X_val, logger, eval_every, track_memory)."""
+    if model_name in ("maf", "nsf"):
+        c = flows[model_name.upper()]
+        return dict(epochs=c["epochs"], batch_size=c["batch_size"], lr=c["lr"], weight_decay=c["weight_decay"])
+    if model_name == "gnf":
+        per_n = lambda v: v[n] if isinstance(v, dict) else v
+        return dict(epochs=per_n(gnf["epochs"]), batch_size=gnf["batch_size"], lr=gnf["lr"],
+                    weight_decay=gnf["weight_decay"], verbose=gnf.get("verbose", False))
+    return dict(epochs=be["epochs"], batch_size=be["batch_size"], lr_map=be["lr_map"],
+                lr_ordering=be["lr_ordering"], lr_sparsity=be["lr_sparsity"],
+                l2=be["l2"], l1=be.get("l1", None), sparsity_strength=be["sparsity_strength"],
+                optimizer=be.get("optimizer", "adam"), map_refine_tail=be.get("map_refine_tail", False),
+                n_samples=be.get("n_samples", 10), verbose=False)
+
+def history_to_logger(model, logger, dagness=False):
+    """Copy a baseline's own train/val trace (model.history_) into the TrainingLogger."""
+    if logger is None:
+        return
+    h = model.history_
+    cols = [h["epoch"], h["nll_train"], h["nll_val"], h["nll_val_median"], h["nll_val_max"]]
+    if dagness:
+        cols.append(h["dagness"])
+    logger.history = []
+    for row in zip(*cols):
+        ep, tr, v, vmed, vmax = row[:5]
+        entry = {"epoch": ep, "nll": tr, "train_nll_eval": tr, "val_nll": v,
+                 "val_nll_median": vmed, "val_nll_max": vmax}
+        if dagness:
+            entry["dagness"] = row[5]
+        logger.history.append(entry)
 
 
 def eval_metrics(model, X_train, X_test, X_val, nll_true_test, nll_true_val, B, d) -> dict:
@@ -152,17 +193,12 @@ def eval_both(model, X_train, X_test, X_val, nll_true_test, nll_true_val, B, d) 
         out["best_val_nll"] = float(model.best_val_nll_)
     return out
 
+def prepare_data(cfg, graph, sem, d, e, n, seed):
+    """One draw split into train | test | val, standardized on train, plus the true NLLs.
 
-def run_one(model_name, graph, sem, d, e, n, seed, cfg, logger=None,
-            checkpoint_dir=None, n_checkpoints=0) -> dict:
-    """Fit one (model, graph, sem, d, e, n, seed) cell; return a flat metrics dict (nats).
-
-    Standardize on TRAIN (shared scaler); held-out test = a fresh slice of the same
-    generative process. gap_to_true = NLL_model - NLL_true, with the true log-density
-    corrected to standardized space by + sum(log scaler.scale_). Funnel has no sem/e.
-    An optional TrainingLogger records the SSTM training dynamics.
+    Returns (B, true_order, X_train, X_test, X_val, nll_true_test, nll_true_val, sampler).
+    The true log density is moved to standardized space with + sum(log scaler.scale_).
     """
-    be, notears = cfg["SSTM"], cfg["NotearsMLP"]
     n_test, n_val = int(cfg["n_test"]), int(cfg["n_val"])
     s0 = int(e) * d if e is not None else 0            # ignored for funnel
 
@@ -181,76 +217,42 @@ def run_one(model_name, graph, sem, d, e, n, seed, cfg, logger=None,
     log_scale = np.log(scaler.scale_).sum()
     nll_true_test = float(-(log_p_test + log_scale).mean())
     nll_true_val  = float(-(log_p_val  + log_scale).mean())
-    fit_kw = dict(epochs=be["epochs"], batch_size=be["batch_size"], lr_map=be["lr_map"], lr_ordering=be["lr_ordering"], lr_sparsity=be["lr_sparsity"],
-                  l2=be["l2"], l1=be.get("l1", None), sparsity_strength=be["sparsity_strength"],
-                  optimizer=be.get("optimizer", "adam"), map_refine_tail=be.get("map_refine_tail", False),
-                  n_samples=be.get("n_samples", 10), verbose=False)
+    return B, true_order, X_train, X_test, X_val, nll_true_test, nll_true_val, sampler
 
+def run_one(model_name, graph, sem, d, e, n, seed, cfg, logger=None,
+            checkpoint_dir=None, n_checkpoints=0) -> dict:
+    """Fit one (model, graph, sem, d, e, n, seed) cell; return a flat metrics dict (nats).
+
+    Standardize on TRAIN (shared scaler); held-out test = a fresh slice of the same
+    generative process. gap_to_true = NLL_model - NLL_true, with the true log-density
+    corrected to standardized space by + sum(log scaler.scale_). Funnel has no sem/e.
+    An optional TrainingLogger records the SSTM training dynamics.
+    """
+    be, notears = cfg["SSTM"], cfg["NotearsMLP"]
+    flows, gnf = {"MAF": cfg.get("MAF"), "NSF": cfg.get("NSF")}, cfg.get("GNF")
+    B, true_order, X_train, X_test, X_val, nll_true_test, nll_true_val, sampler = prepare_data(
+        cfg, graph, sem, d, e, n, seed)
     base = {"model": model_name, "sampler": sampler, "graph": graph, "sem": sem,
             "d": int(d), "e": (int(e) if e is not None else None), "n": int(n), "seed": int(seed),
             "nnz_true": int(B.sum())}
 
-    if model_name in ("maf", "nsf"):
-        # external flow baseline: own fit signature (no SSTM kwargs, no checkpoints);
-        # density metrics only. Seeded globally by run_cell (FlowBase does not self-seed;
-        # nflows' RandomPermutation and init draw from the global torch RNG).
-        # Training dynamics go through the same TrainingLogger destination as SSTM:
-        # FlowBase records train/val NLL via eval_every, adapted here into logger.history
-        flows = {"MAF": cfg.get("MAF"), "NSF": cfg.get("NSF")}
-        c = flows[model_name.upper()]
-        model = build_model(model_name, d, seed, B, true_order, X_train, be, notears, flows=flows)
-        model.fit(X_train, epochs=c["epochs"], batch_size=c["batch_size"],
-                  lr=c["lr"], weight_decay=c["weight_decay"],
-                  X_val=X_val,   # always passed: best-val restore (the flows' papers' protocol);
+    model = build_model(model_name, d, seed, B, true_order, X_train, be, notears,
+                        flows=flows, gnf=gnf, n=n)
+    kw = fit_kw(model_name, be=be, flows=flows, gnf=gnf, n=n)
+    extra = {}
+    if model_name in ("maf", "nsf", "gnf"):
+        # external baselines: best-val restore (their papers' protocol); their own trace -> logger.
+        # Seeded globally by run_cell (they do not self-seed).
+        model.fit(X_train, **kw, X_val=X_val,
                   eval_every=(logger.log_every if logger is not None else 0))
-        if logger is not None:
-            h = model.history_
-            logger.history = [
-                {"epoch": e, "nll": tr, "train_nll_eval": tr, "val_nll": v,
-                 "val_nll_median": vmed, "val_nll_max": vmax}
-                for e, tr, v, vmed, vmax in zip(h["epoch"], h["nll_train"], h["nll_val"],
-                                                h["nll_val_median"], h["nll_val_max"])
-            ]
-        return {**base, **eval_both(model, X_train, X_test, X_val, nll_true_test, nll_true_val, B, d), "n_random_orders": 1}
-
-    if model_name == "gnf":
-        # Graphical Normalizing Flow (Wehenkel & Louppe 2021): the joint graph+density
-        # baseline, via the sachs wrapper (committed-gated best-val, in-run post-processing);
-        # adjacency scored like SSTM via get_adjacency_matrix in eval_metrics.
-        g = cfg["GNF"]
-        # epochs / cadence / gamma may be given per training size n (dict) or as a plain
-        # value (e.g. from an --ablate override), which is used as-is.
-        per_n = lambda v: v[n] if isinstance(v, dict) else v
-        model = GNFBaseline(emb_net=g["emb_net"], int_net=g["int_net"], nb_steps=g["nb_steps"],
-                            solver=g["solver"], l1=g["l1"],
-                            nb_steps_dual=per_n(g["nb_steps_dual"]),
-                            gamma=per_n(g.get("gamma")))   # None = their released 0.9
-        ep = per_n(g["epochs"])
-        model.fit(X_train, epochs=ep, batch_size=g["batch_size"], lr=g["lr"],
-                  weight_decay=g["weight_decay"], X_val=X_val,
-                  verbose=g.get("verbose", False),   # --set GNF.verbose=true -> per-100-epoch progress
-                  eval_every=(logger.log_every if logger is not None else 0))
-        if logger is not None:
-            h = model.history_
-            logger.history = [
-                {"epoch": ep, "nll": tr, "train_nll_eval": tr, "val_nll": v,
-                 "val_nll_median": vmed, "val_nll_max": vmax, "dagness": dg}
-                for ep, tr, v, vmed, vmax, dg in zip(h["epoch"], h["nll_train"], h["nll_val"],
-                                                     h["nll_val_median"], h["nll_val_max"],
-                                                     h["dagness"])
-            ]
-        return {**base, **eval_both(model, X_train, X_test, X_val, nll_true_test, nll_true_val, B, d),
-                "n_random_orders": 1, "dagness_final": model.dagness_final_,
-                "gnf_events": model.step_log_[:20]}
-
-    if model_name == "random":
-        # baseline: ONE random order per seed (seed-derived in build_model), single fit, no logging --
-        # the seed axis provides the spread, like every other model (no inner K-order averaging).
-        model = build_model("random", d, seed, B, true_order, X_train, be, notears)
-        model.fit(X_train, **fit_kw, logger=None, X_val=X_val)   # report-only trace -> best/last kept
-        return {**base, **eval_both(model, X_train, X_test, X_val, nll_true_test, nll_true_val, B, d), "n_random_orders": 1}
-
-    model = build_model(model_name, d, seed, B, true_order, X_train, be, notears)
-    model.fit(X_train, **fit_kw, logger=logger, X_val=X_val,
-              checkpoint_dir=checkpoint_dir, n_checkpoints=n_checkpoints)
-    return {**base, **eval_both(model, X_train, X_test, X_val, nll_true_test, nll_true_val, B, d), "n_random_orders": 1}
+        history_to_logger(model, logger, dagness=(model_name == "gnf"))
+        if model_name == "gnf":
+            extra = {"dagness_final": model.dagness_final_, "gnf_events": model.step_log_[:20]}
+    elif model_name == "random":
+        # ONE seed-derived random order, single fit, no logging (the seed axis gives the spread)
+        model.fit(X_train, **kw, logger=None, X_val=X_val)
+    else:
+        model.fit(X_train, **kw, logger=logger, X_val=X_val,
+                  checkpoint_dir=checkpoint_dir, n_checkpoints=n_checkpoints)
+    return {**base, **eval_both(model, X_train, X_test, X_val, nll_true_test, nll_true_val, B, d),
+            "n_random_orders": 1, **extra}

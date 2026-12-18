@@ -81,7 +81,7 @@ uci:
 
 # Synthetic density + structure grid (generated DAGs, funnel, hierarchical).
 synthetic:
-  models:     [oracle, random, two_stage, learned, maf, nsf]   # structure source (SSTM) + flow baselines (density only)
+  models:     [oracle, random, two_stage, learned, maf, nsf, gnf]   # structure source (SSTM) + flow baselines (density only)
   graph_type: ["ER", "SF", "funnel", "hierarch"]         # funnel = Neal's funnel; hier = 2-level hierarchical (both no sem, no e)
   sem:        ["gauss", "mlp"]                       # linear-Gaussian + nonlinear-MLP (ER/SF only)
   d:          [10,20]                                # number of nodes
@@ -93,7 +93,7 @@ synthetic:
   log_every:  10                                       # per-epoch TrainingLogger cadence (0 = off)
   n_checkpoints: 10                                    # model checkpoints per cell for the learned model (0 = off)
 
-  SSTM:
+  SSTM: &syn_sstm
     epochs: 500
     hidden: [32, 32]
     disconnect_first_n: 2
@@ -149,7 +149,7 @@ synthetic:
     lr: 3.0e-4
     weight_decay: 0.0
 
-  GNF:                       # Wehenkel & Louppe 2021 (joint graph+density baseline). Anchor =
+  GNF: &syn_gnf                      # Wehenkel & Louppe 2021 (joint graph+density baseline). Anchor =
     emb_net: [100, 100, 100, 30]   # their published Sachs config (paper App C.1 + script CLI
     int_net: [50, 50, 50]          # defaults, same provenance split as the sachs block). The
     l1: 12.0                       # toy-recipe alternative (lr 1e-4, l1 1.0, cadence 20,
@@ -284,3 +284,24 @@ sachs:
     batch_size: 100
     lr: 1.0e-3
     weight_decay: 1.0e-5
+
+
+
+# Training and sampling cost: SSTM vs GNF on the funnel (appendix tab:cost).
+# Same data and model settings as synthetic (YAML anchors). Run on one GPU, one job at a time.
+cost:
+  models:     [learned, gnf]
+  graph_type: [funnel]                 # funnel has no sem/e axes
+  d:          [10, 20]
+  n:          [1000]
+  seeds:      [0, 1, 2, 3, 4]
+  n_test:     5000
+  n_val:      5000
+  log_every:     10                    # SSTM cadence, as in the paper runs (logging changes SSTM's RNG path)
+  log_every_gnf: 100                   # GNF cadence, as in the paper runs
+  n_checkpoints: 0                     # no checkpoint saving inside fit: it would count as training time
+  time_sampling:   5000                # draws timed after training
+  sample_n_bisect: null                 # null = each model's default: SSTM 50, GNF 20 (as in the paper)
+  save_models:     results/cost/models # weights + draws for sample_timing.py
+  SSTM: *syn_sstm
+  GNF: *syn_gnf

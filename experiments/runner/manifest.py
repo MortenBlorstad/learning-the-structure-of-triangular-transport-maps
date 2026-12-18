@@ -75,3 +75,17 @@ register(Experiment(
     run_one=_sx.run_one,
     logs_cell=_sx.logs_cell,
 ))
+
+
+# --- cost (timing and memory) ------------------------------------------------ #
+from experiments.cost import experiment as _cost
+
+register(Experiment(
+    name="cost",
+    config_key="cost",
+    cells=_cost.cells,
+    cell_id=_cost.cell_id,
+    run_one=_cost.run_one,
+    logs_cell=_cost.logs_cell,
+))
+
