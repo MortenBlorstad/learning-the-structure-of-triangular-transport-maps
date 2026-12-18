@@ -22,4 +22,7 @@ experiments/sachs/data/
 results/
 
 # Figure sources: assets/ keeps the built figures, assets/code/ builds them.
+# Video is too big for git; the mp4 and the GIF fallback stay local.
 assets/code/
+assets/*.mp4
+assets/*.gif
